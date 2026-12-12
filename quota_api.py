@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from email.utils import parsedate_to_datetime
 import fcntl
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -36,13 +37,18 @@ CLAUDE_CLI_AGENT = "claude-cli/2.1.282 (external, cli)"
 # The account's plan, read as Claude Code does. Not the usage endpoint, so it
 # does not count against that endpoint's back-to-back throttle.
 CLAUDE_PROFILE_URL = "https://api.anthropic.com/api/oauth/profile"
+# Token endpoint error codes meaning the saved sign-in is dead and only a new one
+# helps: the OAuth standard's code (RFC 6749 section 5.2), and the Codex issuer's.
+DEAD_SIGN_IN = frozenset({"invalid_grant", "refresh_token_expired", "refresh_token_reused",
+                          "refresh_token_invalidated"})
 
 
 class QuotaError(Exception):
-    def __init__(self, message, status=None, retry_after=0, fallback=None):
+    def __init__(self, message, status=None, retry_after=0, fallback=None, code=None):
         super().__init__(message)
         self.status, self.retry_after = status, retry_after
         self.fallback = fallback
+        self.code = code  # A DEAD_SIGN_IN code, never other provider text.
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -61,6 +67,25 @@ def retry_seconds(value, now=None):
             return max(0, parsedate_to_datetime(value).timestamp() - (time.time() if now is None else now))
         except (ValueError, TypeError, OverflowError):
             return 0
+
+
+def dead_sign_in_code(raw):
+    """The DEAD_SIGN_IN code in an error body, or None.
+
+    Issuers send it as `error`, `error.code` or `code`. Error bodies can echo
+    credentials, so nothing but a known code leaves this function.
+    """
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    error = data.get("error")
+    for value in (error, error.get("code") if isinstance(error, dict) else None, data.get("code")):
+        if isinstance(value, str) and value.lower() in DEAD_SIGN_IN:
+            return value.lower()
+    return None
 
 
 def request_json(url, *, payload=None, form=False, headers=None):
@@ -84,9 +109,14 @@ def request_json(url, *, payload=None, form=False, headers=None):
             return result
     except urllib.error.HTTPError as exc:
         delay = retry_seconds(exc.headers.get("Retry-After"))
-        exc.close()
+        try:
+            code = dead_sign_in_code(exc.read(65_536))
+        except (OSError, HTTPException):  # The status alone still describes the failure.
+            code = None
+        finally:
+            exc.close()
         label = {401: "Sign-in expired", 403: "Access denied", 429: "Provider rate limited"}.get(exc.code, "Provider request failed")
-        raise QuotaError(f"{label} (HTTP {exc.code})", exc.code, delay) from None
+        raise QuotaError(f"{label} (HTTP {exc.code})", exc.code, delay, code=code) from None
     except (urllib.error.URLError, TimeoutError, OSError):
         raise QuotaError("Network unavailable") from None
     except (ValueError, UnicodeError):
@@ -263,13 +293,20 @@ class Provider:
         self.reset_warning = None
 
     def refresh(self, creds):
+        expired = f"Sign-in expired: run quota_auth.py {self.store.account}"
         if not creds.get("refresh_token"):
-            raise QuotaError("Sign-in needs renewal; run quota_auth.py")
+            raise QuotaError(expired)
         _, token_url, client = PROVIDERS[self.name]
         payload = {"grant_type": "refresh_token", "refresh_token": creds["refresh_token"], "client_id": client}
         if self.name == "claude":
             payload["scope"] = "user:profile"
-        response = self.request(token_url, payload=payload, form=self.name == "codex")
+        try:
+            response = self.request(token_url, payload=payload, form=self.name == "codex")
+        except QuotaError as exc:
+            # Other failures (network, rate limit, server error) can recover by retrying.
+            if exc.status == 401 or exc.code in DEAD_SIGN_IN:
+                raise QuotaError(expired, exc.status, exc.retry_after, code=exc.code) from None
+            raise
         updated = token_record(response, creds)
         self.store.save(updated)
         return updated

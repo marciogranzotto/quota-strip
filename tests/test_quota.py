@@ -7,10 +7,12 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
+import urllib.error
 from zoneinfo import ZoneInfo
 
 from quota_api import (CLAUDE_PROFILE_URL, CLAUDE_RESET_URL, PROVIDERS, ClaudeProfile, CredentialStore,
-                       NoRedirect, Provider, QuotaError, atomic_json, retry_seconds, token_record)
+                       NoRedirect, Provider, QuotaError, atomic_json, dead_sign_in_code, request_json,
+                       retry_seconds, token_record)
 from quota_auth import account_id_from_token, claude_login, codex_login, pkce_challenge
 from quota_model import (ResetBank, ResetKind, Snapshot, Window, WEEK, FIVE_HOURS, claude_plan,
                          claude_reset_bank, claude_reset_kind, codex_plan, countdown, parse_claude,
@@ -593,6 +595,59 @@ class StorageAndAuthTests(unittest.TestCase):
         self.assertEqual(provider.store.read()["refresh_token"], "new-refresh")
         self.assertEqual(len(calls), 3)  # Token, usage, then profile with the new token.
         self.assertEqual(calls[2][0], CLAUDE_PROFILE_URL)
+
+    def refresh_error(self, account, status, body):
+        """The error shown when the token endpoint answers a refresh with this response."""
+        failure = urllib.error.HTTPError("https://example.test", status, "", {}, io.BytesIO(body))
+        provider = Provider(account, self.home)
+        provider.store.save({"access_token": "old", "refresh_token": "old-refresh", "expires_at": 1})
+        with patch("urllib.request.OpenerDirector.open", side_effect=failure) as opened:
+            with self.assertRaises(QuotaError) as caught:
+                provider.fetch()
+        self.assertEqual(opened.call_count, 1)  # A dead sign-in is not retried within a fetch.
+        self.assertEqual(provider.store.read()["refresh_token"], "old-refresh")
+        return caught.exception
+
+    def test_dead_sign_in_names_the_account_to_renew(self):
+        for account, status, body in (
+                ("claude2", 400, b'{"error":"invalid_grant","error_description":"Refresh token expired"}'),
+                ("codex", 400, b'{"error":{"code":"refresh_token_reused","message":"secret"}}'),
+                ("codex", 403, b'{"code":"refresh_token_invalidated"}'),
+                ("codex", 401, b"not json")):
+            with self.subTest(account=account, body=body):
+                error = self.refresh_error(account, status, body)
+                self.assertEqual(str(error), f"Sign-in expired: run quota_auth.py {account}")
+                self.assertEqual(error.status, status)
+
+    def test_recoverable_refresh_failure_does_not_ask_for_sign_in(self):
+        for status, body, message in (
+                (400, b'{"error":"invalid_request"}', "Provider request failed (HTTP 400)"),
+                (429, b'{"error":{"type":"rate_limit_error"}}', "Provider rate limited (HTTP 429)"),
+                (503, b"<html>", "Provider request failed (HTTP 503)")):
+            with self.subTest(status=status):
+                self.assertEqual(str(self.refresh_error("claude2", status, body)), message)
+
+    def test_missing_refresh_token_names_the_account(self):
+        provider = Provider("claude2", self.home, Mock())
+        provider.store.save({"access_token": "old", "expires_at": 1})
+        with self.assertRaisesRegex(QuotaError, "^Sign-in expired: run quota_auth.py claude2$"):
+            provider.fetch()
+        provider.request.assert_not_called()
+
+    def test_error_body_yields_only_known_codes(self):
+        self.assertEqual(dead_sign_in_code(b'{"error":"INVALID_GRANT"}'), "invalid_grant")
+        for body in (b"", b"[]", b"null", b'{"error":null}', b'{"error":{"code":7}}', b'{"error":["invalid_grant"]}',
+                     b'{"error":"token sk-secret rejected"}', b"\xff\xfe", b"[" * 65_536):
+            with self.subTest(body=body[:40]):
+                self.assertIsNone(dead_sign_in_code(body))
+
+    def test_unreadable_error_body_keeps_the_status(self):
+        failure = urllib.error.HTTPError("https://example.test", 502, "", {}, io.BytesIO())
+        with patch.object(failure, "read", side_effect=TimeoutError), \
+                patch("urllib.request.OpenerDirector.open", side_effect=failure):
+            with self.assertRaisesRegex(QuotaError, r"^Provider request failed \(HTTP 502\)$") as caught:
+                request_json("https://example.test")
+        self.assertIsNone(caught.exception.code)
 
     def test_403_does_not_refresh(self):
         def request(url, **kw):

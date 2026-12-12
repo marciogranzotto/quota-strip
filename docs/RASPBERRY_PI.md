@@ -76,7 +76,14 @@ python3 /opt/quota-strip/quota_auth.py claude
 python3 /opt/quota-strip/quota_auth.py codex
 ```
 
-Follow the browser links from your phone or computer. Claude's terminal flow asks for the returned `code#state` with hidden input; Codex uses a short device code. Credentials are stored with mode `0600` under the appliance user's `~/.config/quota-strip`. Never put them in Git or share the token files. Token renewal is automatic, but revoked access requires sign-in again.
+Follow the browser links from your phone or computer. Claude's terminal flow asks for the returned `code#state` with hidden input; Codex uses a short device code. Credentials are stored with mode `0600` under the appliance user's `~/.config/quota-strip`. Never put them in Git or share the token files. Token renewal is automatic until the provider ends the sign-in itself. The panel then keeps its last reading, marked `STALE`, and shows **Sign-in expired: run quota_auth.py** followed by the account. Sign that account in again and restart the dashboard so it fetches immediately:
+
+```sh
+python3 /opt/quota-strip/quota_auth.py claude2   # the account named on the panel
+systemctl --user restart quota-strip.service
+```
+
+From another computer, use `ssh -t` so the hidden prompt has a terminal. The link signs in whichever account the browser is using, so with two Claude accounts open it in a private window.
 
 To show a second Claude account, sign it in as `claude2` (log in with that account in the browser) and list it in `~/.config/quota-strip/display.env`:
 

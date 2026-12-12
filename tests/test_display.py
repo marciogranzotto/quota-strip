@@ -76,5 +76,36 @@ class ResetHeaderTests(unittest.TestCase):
         self.assertEqual(([t for t, *_ in top], notes), (["0 LIMIT RESETS"], ["None available"]))
 
 
+@unittest.skipIf(pygame is None, "pygame is not installed")
+class FooterTests(unittest.TestCase):
+    def test_expired_sign_in_fits_the_narrow_panel(self):
+        """The account to renew ends the message, so truncation would hide it."""
+        from quota_accounts import ACCOUNTS
+        from quota_display import Display
+        from quota_model import Snapshot, Window, WEEK
+        from quota_state import Reading
+        pygame.init()
+        self.addCleanup(pygame.quit)
+        display = Display(pygame.display.set_mode((1920, 480)), ZoneInfo("UTC"))
+        rendered = []
+        font = display.font
+
+        class Recorder:
+            def __init__(self, inner):
+                self.size, self.inner = inner.size, inner
+
+            def render(self, value, *args):
+                rendered.append(value)
+                return self.inner.render(value, *args)
+        display.font = lambda *args: Recorder(font(*args))
+        message = "Sign-in expired: run quota_auth.py claude2"
+        month_old = Snapshot("claude", (Window("seven_day", "Weekly", 59, NOW, WEEK),), NOW - 30 * 86400, "account")
+        for snapshot in (month_old, None):
+            with self.subTest(snapshot=snapshot is not None):
+                rendered.clear()
+                display.panel(ACCOUNTS["claude2"], Reading(snapshot, message), 653, 613, NOW)
+                self.assertTrue(any(value.endswith(message) for value in rendered), rendered)
+
+
 if __name__ == "__main__":
     unittest.main()
